@@ -1,23 +1,57 @@
 const Notification = require("../models/Notification");
 const logger = require("../config/logger");
 
-// GET /api/notifications - sirf logged-in user ki apni
+const isObjectId = (value) => typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
+
+// GET /api/notifications?unread=true&page=&limit= - only the logged-in user's own
 exports.getMyNotifications = async (req, res) => {
   try {
-    const notifications = await Notification.find({ user: req.user._id })
-      .sort({ createdAt: -1 })
-      .limit(30);
-    res.json(notifications);
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 50);
+
+    const own = { user: req.user._id };
+    const filter = req.query.unread === "true" ? { ...own, read: false } : own;
+
+    const [notifications, total, unreadCount] = await Promise.all([
+      Notification.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+      Notification.countDocuments(filter),
+      Notification.countDocuments({ ...own, read: false }),
+    ]);
+
+    res.json({
+      notifications,
+      total,
+      unreadCount,
+      page,
+      pages: Math.max(Math.ceil(total / limit), 1),
+    });
   } catch (err) {
     logger.error(`Get notifications error: ${err.message}`);
     res.status(500).json({ message: "Failed to fetch notifications" });
   }
 };
 
+// GET /api/notifications/unread-count - light endpoint for the bell, returns only a number
+exports.getUnreadCount = async (req, res) => {
+  try {
+    const count = await Notification.countDocuments({ user: req.user._id, read: false });
+    res.json({ count });
+  } catch (err) {
+    logger.error(`Unread count error: ${err.message}`);
+    res.status(500).json({ message: "Failed to fetch unread count" });
+  }
+};
+
 // PUT /api/notifications/:id/read
 exports.markAsRead = async (req, res) => {
   try {
-    // _id aur user dono match hone chahiye, warna kisi aur ki notification touch nahi hogi
+    if (!isObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid notification id" });
+    }
+    // _id and user must both match, so nobody can touch someone else's notification
     const notification = await Notification.findOneAndUpdate(
       { _id: req.params.id, user: req.user._id },
       { read: true },
@@ -27,27 +61,42 @@ exports.markAsRead = async (req, res) => {
     res.json(notification);
   } catch (err) {
     logger.error(`Mark read error: ${err.message}`);
-    res.status(400).json({ message: "Invalid notification id" });
+    res.status(500).json({ message: "Failed to update notification" });
   }
 };
 
 // PUT /api/notifications/read-all
 exports.markAllAsRead = async (req, res) => {
   try {
-    await Notification.updateMany({ user: req.user._id, read: false }, { read: true });
-    res.json({ message: "All notifications marked as read" });
+    const result = await Notification.updateMany({ user: req.user._id, read: false }, { read: true });
+    res.json({ message: "All notifications marked as read", updated: result.modifiedCount });
   } catch (err) {
     logger.error(`Mark all read error: ${err.message}`);
     res.status(500).json({ message: "Failed to update notifications" });
   }
 };
 
-// Internal helper - doosre controllers use karenge, ye HTTP route nahi hai
+// DELETE /api/notifications/:id
+exports.deleteNotification = async (req, res) => {
+  try {
+    if (!isObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid notification id" });
+    }
+    const deleted = await Notification.findOneAndDelete({ _id: req.params.id, user: req.user._id });
+    if (!deleted) return res.status(404).json({ message: "Notification not found" });
+    res.json({ message: "Notification deleted" });
+  } catch (err) {
+    logger.error(`Delete notification error: ${err.message}`);
+    res.status(500).json({ message: "Failed to delete notification" });
+  }
+};
+
+// Internal helper used by other controllers (not an HTTP route)
 exports.createNotification = async ({ userId, message, type, relatedId }) => {
   try {
     await Notification.create({ user: userId, message, type, relatedId });
   } catch (err) {
-    // Notification fail hone se main kaam (appointment booking) nahi rukna chahiye
+    // A failed notification must never break the main action (booking, billing, ...)
     logger.error(`Failed to create notification: ${err.message}`);
   }
 };

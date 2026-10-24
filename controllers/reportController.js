@@ -4,14 +4,15 @@ const Doctor = require("../models/Doctor");
 const Patient = require("../models/Patient");
 const Prescription = require("../models/Prescription");
 const logger = require("../config/logger");
+const { parseDate, todayString } = require("../utils/schedule");
 
+const HOSPITAL_TZ = "Asia/Kolkata";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Appointment dates UTC midnight par store hoti hain, isliye "aaj" bhi UTC midnight se naapte hain
-const startOfToday = () => {
-  const now = new Date();
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-};
+const round2 = (n) => Math.round(n * 100) / 100;
+
+// Today in hospital time, as the UTC-midnight Date that appointments are stored with
+const startOfToday = () => parseDate(todayString());
 
 const statusCounts = async (filter) => {
   const rows = await Appointment.aggregate([
@@ -25,8 +26,7 @@ const statusCounts = async (filter) => {
   return result;
 };
 
-const round2 = (n) => Math.round(n * 100) / 100;
-
+// Adds up an expression over all bills that match
 const sumBills = async (match, expression) => {
   const [row] = await Bill.aggregate([
     { $match: match },
@@ -44,34 +44,44 @@ const outstandingAmount = (match = {}) =>
     { ...match, status: { $ne: "paid" } },
     { $subtract: ["$totalAmount", { $ifNull: ["$amountPaid", 0] }] }
   );
-// Pichhle 6 mahine ka paid revenue, jis mahine me bill nahi bana wahan 0 dikhega
-// Money received per month for the last 6 months, months without payments show 0
+
+// Money received per month for the last 6 months (hospital time). Months with no payments show 0.
 const monthlyRevenue = async () => {
-  const now = new Date();
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
+  const [yearNow, monthNow] = todayString().split("-").map(Number);
+
+  const months = [];
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(Date.UTC(yearNow, monthNow - 1 - i, 1));
+    months.push({
+      y: d.getUTCFullYear(),
+      m: d.getUTCMonth() + 1,
+      label: d.toLocaleString("en-US", { month: "short", timeZone: "UTC" }),
+    });
+  }
+
+  // One extra day of margin at the start; rows outside the 6 months are ignored below
+  const start = new Date(Date.UTC(months[0].y, months[0].m - 1, 1) - DAY_MS);
 
   const rows = await Bill.aggregate([
     { $unwind: "$payments" },
     { $match: { "payments.paidAt": { $gte: start } } },
     {
       $group: {
-        _id: { y: { $year: "$payments.paidAt" }, m: { $month: "$payments.paidAt" } },
+        _id: {
+          y: { $year: { date: "$payments.paidAt", timezone: HOSPITAL_TZ } },
+          m: { $month: { date: "$payments.paidAt", timezone: HOSPITAL_TZ } },
+        },
         total: { $sum: "$payments.amount" },
       },
     },
   ]);
 
-  const series = [];
-  for (let i = 5; i >= 0; i--) {
-    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
-    const hit = rows.find((r) => r._id.y === d.getUTCFullYear() && r._id.m === d.getUTCMonth() + 1);
-    series.push({
-      month: d.toLocaleString("en-US", { month: "short", timeZone: "UTC" }),
-      revenue: hit ? round2(hit.total) : 0,
-    });
-  }
-  return series;
+  return months.map(({ y, m, label }) => {
+    const hit = rows.find((r) => r._id.y === y && r._id.m === m);
+    return { month: label, revenue: hit ? round2(hit.total) : 0 };
+  });
 };
+
 const countToday = (filter) => {
   const today = startOfToday();
   return Appointment.countDocuments({
@@ -84,7 +94,7 @@ const countToday = (filter) => {
 const countUpcoming = (filter) =>
   Appointment.countDocuments({ ...filter, status: "scheduled", date: { $gte: startOfToday() } });
 
-// Dashboard par sirf naam chahiye, isliye patient ka phone/address jaisa data populate nahi karte
+// The dashboard only needs names, so we do not populate phone, address and so on
 const upcomingAppointments = (filter) =>
   Appointment.find({ ...filter, status: "scheduled", date: { $gte: startOfToday() } })
     .sort({ date: 1 })
@@ -105,8 +115,8 @@ const adminSummary = async () => {
       Doctor.countDocuments(),
       countToday({}),
       statusCounts({}),
-      sumBills({ status: "paid" }),
-      sumBills({ status: { $in: ["unpaid", "partial"] } }),
+      collectedAmount(),
+      outstandingAmount(),
       monthlyRevenue(),
       upcomingAppointments({}),
     ]);
@@ -154,7 +164,7 @@ const patientSummary = async (user) => {
     statusCounts(filter),
     upcomingAppointments(filter),
     Prescription.countDocuments({ patient: patient._id }),
-    sumBills({ patient: patient._id, status: { $in: ["unpaid", "partial"] } }),
+    outstandingAmount({ patient: patient._id }),
   ]);
 
   return {
@@ -164,7 +174,7 @@ const patientSummary = async (user) => {
   };
 };
 
-// GET /api/reports/summary - role ke hisaab se alag data
+// GET /api/reports/summary - different data for each role
 exports.getSummary = async (req, res) => {
   try {
     const { role } = req.user;

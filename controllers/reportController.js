@@ -45,16 +45,18 @@ const outstandingAmount = (match = {}) =>
     { $subtract: ["$totalAmount", { $ifNull: ["$amountPaid", 0] }] }
   );
 // Pichhle 6 mahine ka paid revenue, jis mahine me bill nahi bana wahan 0 dikhega
+// Money received per month for the last 6 months, months without payments show 0
 const monthlyRevenue = async () => {
   const now = new Date();
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
 
   const rows = await Bill.aggregate([
-    { $match: { status: "paid", issuedDate: { $gte: start } } },
+    { $unwind: "$payments" },
+    { $match: { "payments.paidAt": { $gte: start } } },
     {
       $group: {
-        _id: { y: { $year: "$issuedDate" }, m: { $month: "$issuedDate" } },
-        total: { $sum: "$totalAmount" },
+        _id: { y: { $year: "$payments.paidAt" }, m: { $month: "$payments.paidAt" } },
+        total: { $sum: "$payments.amount" },
       },
     },
   ]);
@@ -65,12 +67,11 @@ const monthlyRevenue = async () => {
     const hit = rows.find((r) => r._id.y === d.getUTCFullYear() && r._id.m === d.getUTCMonth() + 1);
     series.push({
       month: d.toLocaleString("en-US", { month: "short", timeZone: "UTC" }),
-      revenue: hit ? hit.total : 0,
+      revenue: hit ? round2(hit.total) : 0,
     });
   }
   return series;
 };
-
 const countToday = (filter) => {
   const today = startOfToday();
   return Appointment.countDocuments({

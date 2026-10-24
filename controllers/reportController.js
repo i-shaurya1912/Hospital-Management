@@ -25,14 +25,25 @@ const statusCounts = async (filter) => {
   return result;
 };
 
-const sumBills = async (match) => {
+const round2 = (n) => Math.round(n * 100) / 100;
+
+const sumBills = async (match, expression) => {
   const [row] = await Bill.aggregate([
     { $match: match },
-    { $group: { _id: null, total: { $sum: "$totalAmount" } } },
+    { $group: { _id: null, total: { $sum: expression } } },
   ]);
-  return row ? row.total : 0;
+  return row ? round2(row.total) : 0;
 };
 
+// Money actually received
+const collectedAmount = (match = {}) => sumBills(match, { $ifNull: ["$amountPaid", 0] });
+
+// Billed but not received yet
+const outstandingAmount = (match = {}) =>
+  sumBills(
+    { ...match, status: { $ne: "paid" } },
+    { $subtract: ["$totalAmount", { $ifNull: ["$amountPaid", 0] }] }
+  );
 // Pichhle 6 mahine ka paid revenue, jis mahine me bill nahi bana wahan 0 dikhega
 const monthlyRevenue = async () => {
   const now = new Date();

@@ -63,4 +63,15 @@ const getSlotsForDate = async (doctor, date) => {
   return { availableSlots, bookedSlots, dayOff: false };
 };
 
-module.exports = { todayString, parseDate, getSlotsForDate };
+
+const MAX_BOOKING_DAYS = 90;
+
+// Furthest date that can be booked, as "YYYY-MM-DD" in hospital time
+const lastBookableString = () => {
+  const today = parseDate(todayString());
+  return new Date(today.getTime() + MAX_BOOKING_DAYS * DAY_MS).toISOString().slice(0, 10);
+};
+
+
+
+module.exports = { todayString, parseDate, getSlotsForDate, lastBookableString };

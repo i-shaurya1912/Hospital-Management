@@ -3,7 +3,7 @@ const Doctor = require("../models/Doctor");
 const Patient = require("../models/Patient");
 const logger = require("../config/logger");
 const { createNotification } = require("./notificationController");
-const { parseDate, todayString, getSlotsForDate } = require("../utils/schedule");
+const { parseDate, todayString, getSlotsForDate, lastBookableString } = require("../utils/schedule");
 
 const STATUSES = ["scheduled", "completed", "cancelled"];
 
@@ -167,6 +167,14 @@ exports.createAppointment = async (req, res) => {
     if (date < todayString()) {
       return res.status(400).json({ message: "You cannot book an appointment in the past" });
     }
+
+
+        if (date > lastBookableString()) {
+      return res
+        .status(400)
+        .json({ message: "Appointments can be booked up to 90 days in advance" });
+    }
+
 
     if (typeof timeSlot !== "string") {
       return res.status(400).json({ message: "A time slot is required" });

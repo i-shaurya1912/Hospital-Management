@@ -14,6 +14,8 @@ const isObjectId = (value) => typeof value === "string" && /^[a-f\d]{24}$/i.test
 
 const round2 = (n) => Math.round(n * 100) / 100;
 const rupees = (amount) => `₹${amount.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+const Notification = require("../models/Notification");
+
 
 // Money is added up in paise (whole numbers) so 0.1 + 0.2 never becomes 0.30000000000000004
 const toPaise = (value) => {
@@ -326,6 +328,7 @@ exports.addPayment = async (req, res) => {
 };
 
 // DELETE /api/bills/:id - admin only, and only a bill that has no payments yet (e.g. created by mistake)
+// DELETE /api/bills/:id - admin only, and only a bill that has no payments yet (e.g. created by mistake)
 exports.deleteBill = async (req, res) => {
   try {
     if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid bill id" });
@@ -339,6 +342,14 @@ exports.deleteBill = async (req, res) => {
     }
 
     logger.warn(`Bill DELETED: ${bill._id} (${rupees(bill.totalAmount)}) by ${req.user.email}`);
+
+    // The bill is gone, so the notifications that point to it should go too
+    try {
+      await Notification.deleteMany({ type: "billing", relatedId: bill._id });
+    } catch (cleanupErr) {
+      logger.error(`Could not clean up notifications of bill ${bill._id}: ${cleanupErr.message}`);
+    }
+
     res.json({ message: "Bill deleted" });
   } catch (err) {
     logger.error(`Delete bill error: ${err.message}`);

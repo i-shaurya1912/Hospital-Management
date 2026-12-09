@@ -1,16 +1,39 @@
 const mongoose = require("mongoose");
+const logger = require("../config/logger");
 
 const medicalRecordSchema = new mongoose.Schema(
   {
     patient: { type: mongoose.Schema.Types.ObjectId, ref: "Patient", required: true },
-    title: { type: String, required: true },
-    description: { type: String },
-    fileName: { type: String, required: true },
-    filePath: { type: String, required: true },
-    fileType: { type: String },
+    title: { type: String, required: true, trim: true, maxlength: 120 },
+    description: { type: String, trim: true, maxlength: 500 },
+    fileName: { type: String, required: true, maxlength: 255 }, // original name, only for display
+    storedName: {
+      type: String,
+      required: true,
+      match: /^[a-f0-9]{32}(\.(pdf|png|jpg|jpeg))?$/,
+    },
+    fileType: { type: String, required: true, enum: ["application/pdf", "image/png", "image/jpeg"] },
+    size: { type: Number, required: true, min: 0 },
     uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: {
+      transform: (doc, ret) => {
+        delete ret.storedName; // internal disk name, clients never need it
+        delete ret.__v;
+        return ret;
+      },
+    },
+  }
 );
 
-module.exports = mongoose.model("MedicalRecord", medicalRecordSchema);
+medicalRecordSchema.index({ patient: 1, createdAt: -1 });
+
+const MedicalRecord = mongoose.model("MedicalRecord", medicalRecordSchema);
+
+MedicalRecord.on("index", (err) => {
+  if (err) logger.error(`MedicalRecord index error: ${err.message}`);
+});
+
+module.exports = MedicalRecord;

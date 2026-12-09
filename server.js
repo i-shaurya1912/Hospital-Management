@@ -20,7 +20,6 @@ const mongoSanitize = require("express-mongo-sanitize");
 const hpp = require("hpp");
 const compression = require("compression");
 const morgan = require("morgan");
-const path = require("path");
 
 const connectDB = require("./config/db");
 const logger = require("./config/logger");
@@ -88,8 +87,7 @@ const authLimiter = rateLimit({
 app.use("/api/auth/login", authLimiter);
 app.use("/api/auth/register", authLimiter);
 
-// Uploaded medical records ki files
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+
 
 // Health check
 app.get("/", (req, res) => res.send("Verma Hospital API is running"));

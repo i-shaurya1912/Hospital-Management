@@ -10,7 +10,7 @@ const { protect, authorize } = require("../middleware/auth");
 router.use(protect);
 
 router.get("/", getPrescriptions);
-router.post("/", authorize("admin", "doctor"), createPrescription);
+router.post("/", authorize("doctor"), createPrescription);
 router.delete("/:id", authorize("admin", "doctor"), deletePrescription);
 
 module.exports = router;

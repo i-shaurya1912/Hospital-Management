@@ -1,6 +1,6 @@
 require("dotenv").config();
 
-// Startup check: zaroori environment variables na hon to server start hi na ho
+// Startup check: do not start without the settings that matter
 const requiredEnv = ["MONGO_URI", "JWT_SECRET", "CLIENT_URL"];
 const missing = requiredEnv.filter((key) => !process.env[key]);
 if (missing.length) {
@@ -20,6 +20,7 @@ const mongoSanitize = require("express-mongo-sanitize");
 const hpp = require("hpp");
 const compression = require("compression");
 const morgan = require("morgan");
+const cookieParser = require("cookie-parser");
 
 const connectDB = require("./config/db");
 const logger = require("./config/logger");
@@ -32,87 +33,92 @@ const billRoutes = require("./routes/billRoutes");
 const medicalRecordRoutes = require("./routes/medicalRecordRoutes");
 const prescriptionRoutes = require("./routes/prescriptionRoutes");
 const notificationRoutes = require("./routes/notificationRoutes");
-
-
 const reportRoutes = require("./routes/reportRoutes");
-
-
 
 const app = express();
 
-// 1. Security headers sabse pehle
+// Our own website's address, without a trailing slash
+const CLIENT_ORIGIN = process.env.CLIENT_URL.replace(/\/+$/, "");
+
+// 1. Security headers first
 app.use(helmet());
 
-// 2. CORS - sirf apni frontend URL se requests accept karo
-app.use(
-  cors({
-    origin: process.env.CLIENT_URL,
-    credentials: true,
-  })
-);
+// 2. CORS: only our own frontend may call the API, and it may send the login cookie
+app.use(cors({ origin: CLIENT_ORIGIN, credentials: true }));
 
-// 3. Body parsing - 10kb se bada JSON body reject ho jayega
+// 3. CSRF defence: a browser always sends an Origin header on writes (POST, PUT, DELETE).
+//    If it names some other website, the request is refused. Scripts and tools send no Origin.
+app.use((req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const origin = req.get("origin");
+  if (origin && origin !== CLIENT_ORIGIN) {
+    logger.warn(`Blocked ${req.method} ${req.originalUrl} from origin ${origin}`);
+    return res.status(403).json({ message: "Request blocked" });
+  }
+  next();
+});
+
+// 4. Body and cookie parsing (JSON over 10 KB is refused)
 app.use(express.json({ limit: "10kb" }));
+app.use(cookieParser());
 
-// 4. Malicious MongoDB operators ($gt, $ne waghera) input se hatao
+// 5. Remove MongoDB operators ($gt, $ne ...) from input
 app.use(mongoSanitize());
 
-// 5. HTTP Parameter Pollution se bachao
+// 6. HTTP parameter pollution
 app.use(hpp());
 
-// 6. Response compression
+// 7. Compression
 app.use(compression());
 
-// 7. Request logging - Morgan ko Winston se jodo
+// 8. Request log through Winston
 app.use(
   morgan("combined", {
     stream: { write: (message) => logger.info(message.trim()) },
   })
 );
 
-// 8. Poore API pe general rate limit
+// 9. General rate limit
 const generalLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minute
-  max: 200, // har IP se max 200 requests / 15 min
+  windowMs: 15 * 60 * 1000,
+  max: 200,
   message: { message: "Too many requests, please try again later" },
 });
 app.use("/api", generalLimiter);
 
-// 9. Login/register pe strict limit (brute-force se bachne ke liye)
+// 10. Strict limit on login and signup (brute force)
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: process.env.NODE_ENV === "production" ? 10 : 100, // production me 10, local testing me 100
+  max: process.env.NODE_ENV === "production" ? 10 : 100,
   message: { message: "Too many login attempts, please try again after 15 minutes" },
 });
 app.use("/api/auth/login", authLimiter);
 app.use("/api/auth/register", authLimiter);
 
-
-
 // Health check
 app.get("/", (req, res) => res.send("Verma Hospital API is running"));
 
-// Routes
+// Routes. Uploaded files are NOT served from a public folder; they go through the records API.
 app.use("/api/auth", authRoutes);
 app.use("/api/patients", patientRoutes);
 app.use("/api/doctors", doctorRoutes);
 app.use("/api/appointments", appointmentRoutes);
 app.use("/api/bills", billRoutes);
-app.use("/api/medical-records", medicalRecordRoutes);
+app.use("/api/medical-records", medicalRoutes());
 app.use("/api/prescriptions", prescriptionRoutes);
 app.use("/api/notifications", notificationRoutes);
-
-
 app.use("/api/reports", reportRoutes);
 
+function medicalRoutes() {
+  return medicalRecordRoutes;
+}
 
-
-// 404 handler - koi route match na ho
+// 404 for unknown URLs
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found" });
 });
 
-// Global error handler - kahin bhi koi unexpected error ho, clean JSON jaye (stack trace nahi)
+// Last safety net: clean JSON, never a stack trace
 app.use((err, req, res, next) => {
   logger.error(`Unhandled error: ${err.message}`);
   res.status(500).json({ message: "Something went wrong on the server" });

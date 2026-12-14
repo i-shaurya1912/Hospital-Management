@@ -1,18 +1,27 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const logger = require("../config/logger");
+const { COOKIE_NAME } = require("../config/session");
 
-// Verifies JWT and attaches logged-in user to req
+// The cookie is the normal way in. The Authorization header stays for scripts and API tools.
+const readToken = (req) => {
+  if (req.cookies && req.cookies[COOKIE_NAME]) return req.cookies[COOKIE_NAME];
+  const header = req.headers.authorization;
+  if (header && header.startsWith("Bearer ")) return header.split(" ")[1];
+  return null;
+};
+
+// Verifies the login and attaches the user to req
 exports.protect = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      logger.warn("Auth failed: no Bearer token in header");
+    const token = readToken(req);
+    if (!token) {
+      logger.warn("Auth failed: no token");
       return res.status(401).json({ message: "Not authorized, no token" });
     }
 
-    const token = authHeader.split(" ")[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    // Only HS256 is accepted, so a token cannot choose a weaker way to be verified
+    const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
 
     req.user = await User.findById(decoded.id).select("-password");
     if (!req.user) {
@@ -27,7 +36,7 @@ exports.protect = async (req, res, next) => {
   }
 };
 
-// Restrict route to specific roles: authorize("admin", "doctor")
+// Restrict a route to some roles: authorize("admin", "doctor")
 exports.authorize = (...roles) => {
   return (req, res, next) => {
     if (!roles.includes(req.user.role)) {

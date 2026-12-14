@@ -104,14 +104,12 @@ app.use("/api/patients", patientRoutes);
 app.use("/api/doctors", doctorRoutes);
 app.use("/api/appointments", appointmentRoutes);
 app.use("/api/bills", billRoutes);
-app.use("/api/medical-records", medicalRoutes());
+app.use("/api/medical-records", medicalRecordRoutes);
 app.use("/api/prescriptions", prescriptionRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/reports", reportRoutes);
 
-function medicalRoutes() {
-  return medicalRecordRoutes;
-}
+
 
 // 404 for unknown URLs
 app.use((req, res) => {

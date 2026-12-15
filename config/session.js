@@ -1,5 +1,8 @@
-// One place for the login cookie settings
+// One place for the login cookie and the lockout settings
 const COOKIE_NAME = "vh_session";
+
+const MAX_FAILED_LOGINS = 5;
+const LOCK_MINUTES = 15;
 
 const isProd = () => process.env.NODE_ENV === "production";
 
@@ -13,4 +16,11 @@ const cookieOptions = () => ({
   path: "/",
 });
 
-module.exports = { COOKIE_NAME, isProd, sessionHours, cookieOptions };
+module.exports = {
+  COOKIE_NAME,
+  MAX_FAILED_LOGINS,
+  LOCK_MINUTES,
+  isProd,
+  sessionHours,
+  cookieOptions,
+};

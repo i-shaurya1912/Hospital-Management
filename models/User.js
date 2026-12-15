@@ -13,6 +13,18 @@ const userSchema = new mongoose.Schema(
     },
     doctorProfile: { type: mongoose.Schema.Types.ObjectId, ref: "Doctor" },
     patientProfile: { type: mongoose.Schema.Types.ObjectId, ref: "Patient" },
+
+    // A temporary password (set by an admin) must be replaced at the first login
+    mustChangePassword: { type: Boolean, default: false },
+    passwordChangedAt: { type: Date },
+
+    // Every login token carries this number. Changing the password raises it,
+    // and that ends all older sessions at once.
+    tokenVersion: { type: Number, default: 0 },
+
+    // Lockout after repeated wrong passwords
+    failedLoginAttempts: { type: Number, default: 0 },
+    lockUntil: { type: Date },
   },
   { timestamps: true }
 );

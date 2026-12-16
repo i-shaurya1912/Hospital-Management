@@ -2,6 +2,7 @@ const Doctor = require("../models/Doctor");
 const Appointment = require("../models/Appointment");
 const User = require("../models/User");
 const logger = require("../config/logger");
+const { passwordProblem } = require("../utils/password");
 
 const { parseDate, getSlotsForDate } = require("../utils/schedule");
 
@@ -144,7 +145,7 @@ exports.getAvailableSlots = async (req, res) => {
   }
 };
 
-// POST /api/doctors - sirf admin. Doctor ka profile aur login account ek sath banta hai.
+// POST /api/doctors - admin only. The doctor's profile and login account are created together.
 exports.createDoctor = async (req, res) => {
   let user = null;
   let doctor = null;
@@ -157,25 +158,23 @@ exports.createDoctor = async (req, res) => {
     if (typeof email !== "string" || email.trim().length > 100 || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({ message: "A valid email is required" });
     }
-    // 72 se upar bcrypt password ko chup-chap kaat deta hai, isliye limit
-    if (
-      typeof password !== "string" ||
-      password.length < 10 ||
-      password.length > 72 ||
-      !/[A-Za-z]/.test(password) ||
-      !/\d/.test(password)
-    ) {
-      return res.status(400).json({
-        message: "Password must be 10-72 characters and include a letter and a number",
-      });
-    }
-
     const cleanEmail = email.trim().toLowerCase();
+
+    const problem = passwordProblem(password, { email: cleanEmail });
+    if (problem) return res.status(400).json({ message: problem });
+
     if (await User.findOne({ email: cleanEmail })) {
       return res.status(400).json({ message: "Email already registered" });
     }
 
-    user = await User.create({ name: data.name, email: cleanEmail, password, role: "doctor" });
+    // The password is temporary: the doctor must replace it at the first login
+    user = await User.create({
+      name: data.name,
+      email: cleanEmail,
+      password,
+      role: "doctor",
+      mustChangePassword: true,
+    });
     doctor = await Doctor.create({ ...data, user: user._id });
     user.doctorProfile = doctor._id;
     await user.save();
@@ -183,7 +182,7 @@ exports.createDoctor = async (req, res) => {
     logger.info(`Doctor created: ${doctor._id} (${cleanEmail}) by ${req.user.email}`);
     res.status(201).json(doctor);
   } catch (err) {
-    // Beech me kuch fail ho to adhura account na bache
+    // If anything fails half way, no half-made account is left behind
     if (doctor) await doctor.deleteOne().catch(() => {});
     if (user) await user.deleteOne().catch(() => {});
 
@@ -194,7 +193,6 @@ exports.createDoctor = async (req, res) => {
     res.status(400).json({ message: "Failed to create doctor" });
   }
 };
-
 // PUT /api/doctors/:id - admin sab kuch, doctor sirf apna limited profile
 exports.updateDoctor = async (req, res) => {
   try {

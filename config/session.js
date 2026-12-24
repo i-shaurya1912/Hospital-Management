@@ -23,12 +23,17 @@ const refreshTokenDays = () => {
 const sessionHours = () =>
   Number(process.env.SESSION_HOURS) > 0 ? Number(process.env.SESSION_HOURS) : 8;
 
-const cookieOptions = () => ({
-  httpOnly: true, // JavaScript on the page can never read this cookie
-  secure: isProd() && process.env.COOKIE_SECURE !== "false", // HTTPS in production (overridable for local HTTP Docker demos)
-  sameSite: "lax",
-  path: "/",
-});
+const cookieOptions = () => {
+  const secure = isProd() && process.env.COOKIE_SECURE !== "false";
+  const rawSameSite = (process.env.COOKIE_SAME_SITE || "lax").toLowerCase();
+  const sameSite = ["lax", "strict", "none"].includes(rawSameSite) ? rawSameSite : "lax";
+  return {
+    httpOnly: true, // JavaScript on the page can never read this cookie
+    secure: sameSite === "none" ? true : secure, // browsers require Secure when SameSite=None
+    sameSite,
+    path: "/",
+  };
+};
 
 const refreshCookieOptions = () => ({
   ...cookieOptions(),

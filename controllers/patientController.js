@@ -1,15 +1,20 @@
 const Patient = require("../models/Patient");
+const Appointment = require("../models/Appointment");
+const Prescription = require("../models/Prescription");
+const MedicalRecord = require("../models/MedicalRecord");
+const Bill = require("../models/Bill");
+const User = require("../models/User");
 const logger = require("../config/logger");
+const { invalidateDashboard } = require("../services/cacheService");
+const { recordAudit } = require("../services/auditService");
 
 const BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
 
-// Search text me regex ke special characters ( . * ( [ ) ko normal text bana deta hai
 const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const isText = (value, max) =>
   typeof value === "string" && value.trim().length > 0 && value.trim().length <= max;
 
-// Body se sirf allowed fields lo aur validate karo. "user" jaisa field kabhi aage nahi jayega.
 const cleanPatientInput = (body, { requireAll }) => {
   const data = {};
 
@@ -53,8 +58,79 @@ const cleanPatientInput = (body, { requireAll }) => {
     }
     data.medicalHistory = list.map((item) => item.trim());
   }
+  if (body.allergies !== undefined) {
+    const list = body.allergies;
+    if (!Array.isArray(list) || list.length > 20 || !list.every((item) => isText(item, 80))) {
+      return { error: "Allergies must be a list of short text items" };
+    }
+    data.allergies = list.map((item) => item.trim());
+  }
 
   return { data };
+};
+
+// GET /api/patients/me - patient self profile + consolidated health summary
+exports.getMyProfile = async (req, res) => {
+  try {
+    const patient = await Patient.findOne({ user: req.user._id }).lean();
+    if (!patient) return res.status(404).json({ message: "Patient profile not found" });
+
+    const [appointmentsCount, prescriptionsCount, recordsCount, billsCount] = await Promise.all([
+      Appointment.countDocuments({ patient: patient._id }),
+      Prescription.countDocuments({ patient: patient._id }),
+      MedicalRecord.countDocuments({ patient: patient._id }),
+      Bill.countDocuments({ patient: patient._id }),
+    ]);
+
+    res.json({
+      patient,
+      counts: {
+        appointments: appointmentsCount,
+        prescriptions: prescriptionsCount,
+        records: recordsCount,
+        bills: billsCount,
+      },
+    });
+  } catch (err) {
+    logger.error(`Get own patient profile error: ${err.message}`);
+    res.status(500).json({ message: "Failed to load profile" });
+  }
+};
+
+// PUT /api/patients/me - patient self-service profile update
+exports.updateMyProfile = async (req, res) => {
+  try {
+    const patient = await Patient.findOne({ user: req.user._id });
+    if (!patient) return res.status(404).json({ message: "Patient profile not found" });
+
+    const updates = {};
+    if (req.body.name !== undefined) updates.name = req.body.name;
+    if (req.body.phone !== undefined) updates.phone = req.body.phone;
+    if (req.body.address !== undefined) updates.address = req.body.address;
+    if (req.body.bloodGroup !== undefined) updates.bloodGroup = req.body.bloodGroup;
+    if (req.body.allergies !== undefined) updates.allergies = req.body.allergies;
+    if (req.body.emergencyContact !== undefined) updates.emergencyContact = req.body.emergencyContact;
+
+    Object.assign(patient, updates);
+    await patient.save();
+
+    if (updates.name) {
+      await User.findByIdAndUpdate(req.user._id, { name: updates.name });
+    }
+
+    await recordAudit({
+      req,
+      action: "PATIENT_PROFILE_UPDATED",
+      entityType: "Patient",
+      entityId: patient._id,
+      metadata: { fields: Object.keys(updates) },
+    });
+
+    res.json({ patient });
+  } catch (err) {
+    logger.error(`Update own patient profile error: ${err.message}`);
+    res.status(400).json({ message: "Failed to update profile" });
+  }
 };
 
 // GET /api/patients?search=&page=&limit= - admin/doctor
@@ -106,13 +182,20 @@ exports.getPatient = async (req, res) => {
   }
 };
 
-// POST /api/patients - admin/doctor (walk-in patient, login account ke bina)
+// POST /api/patients - admin/doctor (walk-in patient)
 exports.createPatient = async (req, res) => {
   try {
     const { data, error } = cleanPatientInput(req.body, { requireAll: true });
     if (error) return res.status(400).json({ message: error });
 
     const patient = await Patient.create(data);
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "PATIENT_CREATED",
+      entityType: "Patient",
+      entityId: patient._id,
+    });
     logger.info(`Patient created: ${patient._id} by user ${req.user.email}`);
     res.status(201).json(patient);
   } catch (err) {
@@ -137,6 +220,13 @@ exports.updatePatient = async (req, res) => {
     );
     if (!patient) return res.status(404).json({ message: "Patient not found" });
 
+    await recordAudit({
+      req,
+      action: "PATIENT_UPDATED",
+      entityType: "Patient",
+      entityId: patient._id,
+      metadata: { fields: Object.keys(data) },
+    });
     logger.info(`Patient updated: ${patient._id} by user ${req.user.email}`);
     res.json(patient);
   } catch (err) {
@@ -145,11 +235,19 @@ exports.updatePatient = async (req, res) => {
   }
 };
 
-// DELETE /api/patients/:id - sirf admin
+// DELETE /api/patients/:id - admin only
 exports.deletePatient = async (req, res) => {
   try {
     const patient = await Patient.findByIdAndDelete(req.params.id);
     if (!patient) return res.status(404).json({ message: "Patient not found" });
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "PATIENT_DELETED",
+      entityType: "Patient",
+      entityId: patient._id,
+      metadata: { name: patient.name },
+    });
     logger.warn(`Patient DELETED: ${patient._id} (${patient.name}) by user ${req.user.email}`);
     res.json({ message: "Patient deleted" });
   } catch (err) {

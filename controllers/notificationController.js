@@ -1,5 +1,6 @@
 const Notification = require("../models/Notification");
 const logger = require("../config/logger");
+const { emitToUser } = require("../services/socketService");
 
 const isObjectId = (value) => typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
 
@@ -34,7 +35,7 @@ exports.getMyNotifications = async (req, res) => {
   }
 };
 
-// GET /api/notifications/unread-count - light endpoint for the bell, returns only a number
+// GET /api/notifications/unread-count
 exports.getUnreadCount = async (req, res) => {
   try {
     const count = await Notification.countDocuments({ user: req.user._id, read: false });
@@ -51,7 +52,6 @@ exports.markAsRead = async (req, res) => {
     if (!isObjectId(req.params.id)) {
       return res.status(400).json({ message: "Invalid notification id" });
     }
-    // _id and user must both match, so nobody can touch someone else's notification
     const notification = await Notification.findOneAndUpdate(
       { _id: req.params.id, user: req.user._id },
       { read: true },
@@ -91,12 +91,21 @@ exports.deleteNotification = async (req, res) => {
   }
 };
 
-// Internal helper used by other controllers (not an HTTP route)
+// Internal helper: persists notification and pushes in real time over Socket.IO
 exports.createNotification = async ({ userId, message, type, relatedId }) => {
   try {
-    await Notification.create({ user: userId, message, type, relatedId });
+    const notification = await Notification.create({ user: userId, message, type, relatedId });
+    emitToUser(userId, "notification:new", {
+      _id: notification._id,
+      message: notification.message,
+      type: notification.type,
+      relatedId: notification.relatedId,
+      read: false,
+      createdAt: notification.createdAt,
+    });
+    return notification;
   } catch (err) {
-    // A failed notification must never break the main action (booking, billing, ...)
     logger.error(`Failed to create notification: ${err.message}`);
+    return null;
   }
 };

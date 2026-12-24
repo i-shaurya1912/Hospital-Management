@@ -2,8 +2,12 @@ const mongoose = require("mongoose");
 const Bill = require("../models/Bill");
 const Patient = require("../models/Patient");
 const Appointment = require("../models/Appointment");
+const Notification = require("../models/Notification");
 const logger = require("../config/logger");
 const { createNotification } = require("./notificationController");
+const { invalidateDashboard } = require("../services/cacheService");
+const { generateInvoicePdf } = require("../services/pdfService");
+const { recordAudit } = require("../services/auditService");
 
 const METHODS = ["cash", "card", "upi", "insurance"];
 const STATUSES = ["unpaid", "partial", "paid"];
@@ -11,19 +15,15 @@ const MAX_ITEMS = 30;
 const MAX_AMOUNT = 10000000;
 
 const isObjectId = (value) => typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
-
 const round2 = (n) => Math.round(n * 100) / 100;
 const rupees = (amount) => `₹${amount.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
-const Notification = require("../models/Notification");
 
-
-// Money is added up in paise (whole numbers) so 0.1 + 0.2 never becomes 0.30000000000000004
 const toPaise = (value) => {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > MAX_AMOUNT) {
     return null;
   }
   const paise = Math.round(value * 100);
-  if (Math.abs(value * 100 - paise) > 1e-6) return null; // more than 2 decimals
+  if (Math.abs(value * 100 - paise) > 1e-6) return null;
   return paise;
 };
 
@@ -53,14 +53,14 @@ const cleanItems = (items) => {
 
 const notifyPatient = async (patientId, message, billId) => {
   const patient = await Patient.findById(patientId);
-  if (!patient?.user) return; // walk-in patient without a login account
+  if (!patient?.user) return;
   await createNotification({ userId: patient.user, message, type: "billing", relatedId: billId });
 };
 
 const populateBill = (query) =>
   query.populate("patient", "name phone").populate("appointment", "date timeSlot");
 
-// GET /api/bills?status=&patient=&page=&limit= - admin sees all, patient only their own
+// GET /api/bills
 exports.getBills = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
@@ -92,7 +92,6 @@ exports.getBills = async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
     );
-    // Patients must not see which staff member created the bill or took the payment
     if (req.user.role === "patient") query.select("-createdBy -payments.receivedBy");
 
     const [bills, total, sums] = await Promise.all([
@@ -155,7 +154,36 @@ exports.getBill = async (req, res) => {
   }
 };
 
-// POST /api/bills - admin only. Total and status are always decided by the server.
+// GET /api/bills/:id/pdf - server-side PDF invoice generation
+exports.downloadBillPdf = async (req, res) => {
+  try {
+    if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid bill id" });
+
+    const bill = await populateBill(Bill.findById(req.params.id)).lean();
+    if (!bill) return res.status(404).json({ message: "Bill not found" });
+
+    if (req.user.role === "patient") {
+      const patient = await Patient.findOne({ user: req.user._id });
+      if (!patient || String(bill.patient?._id || bill.patient) !== patient._id.toString()) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+    }
+
+    const pdf = await generateInvoicePdf(bill);
+    const ref = `INV-${String(bill._id).slice(-6).toUpperCase()}`;
+    res.set({
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `attachment; filename="${ref}.pdf"`,
+      "Cache-Control": "private, no-store",
+    });
+    res.send(pdf);
+  } catch (err) {
+    logger.error(`Bill PDF error: ${err.message}`);
+    res.status(500).json({ message: "Failed to generate invoice PDF" });
+  }
+};
+
+// POST /api/bills
 exports.createBill = async (req, res) => {
   try {
     const { patient: patientId, appointment: appointmentId, items } = req.body;
@@ -189,6 +217,15 @@ exports.createBill = async (req, res) => {
       createdBy: req.user._id,
     });
 
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "BILL_CREATED",
+      entityType: "Bill",
+      entityId: bill._id,
+      metadata: { totalAmount: bill.totalAmount },
+    });
+
     logger.info(`Bill created: ${bill._id} (${rupees(bill.totalAmount)}) by ${req.user.email}`);
     await notifyPatient(
       patient._id,
@@ -206,7 +243,7 @@ exports.createBill = async (req, res) => {
   }
 };
 
-// PUT /api/bills/:id - admin only, items can change only until the first payment arrives
+// PUT /api/bills/:id
 exports.updateBill = async (req, res) => {
   try {
     if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid bill id" });
@@ -217,7 +254,6 @@ exports.updateBill = async (req, res) => {
     const cleaned = cleanItems(req.body.items);
     if (cleaned.error) return res.status(400).json({ message: cleaned.error });
 
-    // amountPaid: 0 in the filter keeps this safe even if a payment lands at the same moment
     const bill = await Bill.findOneAndUpdate(
       { _id: req.params.id, amountPaid: 0 },
       { $set: { items: cleaned.items, totalAmount: cleaned.total } },
@@ -231,6 +267,7 @@ exports.updateBill = async (req, res) => {
         : res.status(404).json({ message: "Bill not found" });
     }
 
+    await invalidateDashboard();
     logger.info(`Bill updated: ${bill._id} by ${req.user.email}`);
     res.json(bill);
   } catch (err) {
@@ -239,7 +276,7 @@ exports.updateBill = async (req, res) => {
   }
 };
 
-// POST /api/bills/:id/payments - admin only, records money received
+// POST /api/bills/:id/payments
 exports.addPayment = async (req, res) => {
   try {
     if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid bill id" });
@@ -269,8 +306,6 @@ exports.addPayment = async (req, res) => {
     const paidSoFar = { $ifNull: ["$amountPaid", 0] };
     const paidAfter = { $round: [{ $add: [paidSoFar, amount] }, 2] };
 
-    // One atomic step: the filter re-checks the balance at the moment of writing, so two admins
-    // paying at the same time can never overpay the bill.
     const updated = await Bill.collection.findOneAndUpdate(
       { _id: bill._id, $expr: { $lte: [paidAfter, "$totalAmount"] } },
       [
@@ -309,6 +344,15 @@ exports.addPayment = async (req, res) => {
     const fresh = await populateBill(Bill.findById(bill._id));
     const newBalance = round2(fresh.totalAmount - fresh.amountPaid);
 
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "PAYMENT_RECORDED",
+      entityType: "Bill",
+      entityId: bill._id,
+      metadata: { amount, method: payment.method, status: fresh.status },
+    });
+
     logger.info(
       `Payment recorded: ${rupees(amount)} (${payment.method}) on bill ${bill._id} by ${req.user.email}`
     );
@@ -327,8 +371,7 @@ exports.addPayment = async (req, res) => {
   }
 };
 
-// DELETE /api/bills/:id - admin only, and only a bill that has no payments yet (e.g. created by mistake)
-// DELETE /api/bills/:id - admin only, and only a bill that has no payments yet (e.g. created by mistake)
+// DELETE /api/bills/:id - admin only, unpaid bills only
 exports.deleteBill = async (req, res) => {
   try {
     if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid bill id" });
@@ -341,9 +384,16 @@ exports.deleteBill = async (req, res) => {
         : res.status(404).json({ message: "Bill not found" });
     }
 
-    logger.warn(`Bill DELETED: ${bill._id} (${rupees(bill.totalAmount)}) by ${req.user.email}`);
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "BILL_DELETED",
+      entityType: "Bill",
+      entityId: bill._id,
+      metadata: { totalAmount: bill.totalAmount },
+    });
 
-    // The bill is gone, so the notifications that point to it should go too
+    logger.warn(`Bill DELETED: ${bill._id} (${rupees(bill.totalAmount)}) by ${req.user.email}`);
     try {
       await Notification.deleteMany({ type: "billing", relatedId: bill._id });
     } catch (cleanupErr) {

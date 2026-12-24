@@ -1,0 +1,12 @@
+node_modules
+.env
+.env.local
+.git
+logs/*
+uploads/*
+!uploads/.gitkeep
+*.ps1
+malicious.exe
+test-report.pdf
+tests
+coverage

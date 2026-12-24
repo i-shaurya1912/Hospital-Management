@@ -1,26 +1,49 @@
-// One place for the login cookie and the lockout settings
+// Centralized cookie, token TTL, and account lockout settings
 const COOKIE_NAME = "vh_session";
+const REFRESH_COOKIE_NAME = "vh_refresh";
 
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MINUTES = 15;
 
 const isProd = () => process.env.NODE_ENV === "production";
 
-// Hospital staff log in once per shift. After this many hours the login ends.
-const sessionHours = () => (Number(process.env.SESSION_HOURS) > 0 ? Number(process.env.SESSION_HOURS) : 8);
+// Short-lived access token when refresh flow is active (default 15m; falls back safely)
+const accessTokenMinutes = () => {
+  const value = Number(process.env.ACCESS_TOKEN_MINUTES);
+  return value > 0 ? value : 15;
+};
+
+// Long-lived rotating refresh token
+const refreshTokenDays = () => {
+  const value = Number(process.env.REFRESH_TOKEN_DAYS);
+  return value > 0 ? value : 7;
+};
+
+// Retained for backwards compatibility with scripts expecting SESSION_HOURS
+const sessionHours = () =>
+  Number(process.env.SESSION_HOURS) > 0 ? Number(process.env.SESSION_HOURS) : 8;
 
 const cookieOptions = () => ({
   httpOnly: true, // JavaScript on the page can never read this cookie
-  secure: isProd(), // in production the cookie travels only over HTTPS
-  sameSite: "lax", // not sent with requests that start on another website
+  secure: isProd() && process.env.COOKIE_SECURE !== "false", // HTTPS in production (overridable for local HTTP Docker demos)
+  sameSite: "lax",
   path: "/",
+});
+
+const refreshCookieOptions = () => ({
+  ...cookieOptions(),
+  path: "/api/auth", // Restrict refresh cookie transmission strictly to auth endpoints
 });
 
 module.exports = {
   COOKIE_NAME,
+  REFRESH_COOKIE_NAME,
   MAX_FAILED_LOGINS,
   LOCK_MINUTES,
   isProd,
+  accessTokenMinutes,
+  refreshTokenDays,
   sessionHours,
   cookieOptions,
+  refreshCookieOptions,
 };

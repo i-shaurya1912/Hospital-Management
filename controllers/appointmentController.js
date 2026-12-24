@@ -1,27 +1,26 @@
 const Appointment = require("../models/Appointment");
 const Doctor = require("../models/Doctor");
 const Patient = require("../models/Patient");
+const User = require("../models/User");
 const logger = require("../config/logger");
 const { createNotification } = require("./notificationController");
 const { parseDate, todayString, getSlotsForDate, lastBookableString } = require("../utils/schedule");
+const { invalidateDashboard, invalidateDoctorSlots } = require("../services/cacheService");
+const { enqueueEmail, enqueueAppointmentReminder } = require("../services/queueService");
+const { recordAudit } = require("../services/auditService");
 
 const STATUSES = ["scheduled", "completed", "cancelled"];
 
 const isObjectId = (value) => typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
-
-// "Dr. Priya" ke aage dobara "Dr." na lage
 const withDr = (name) => (/^dr\.?\s/i.test(name) ? name : `Dr. ${name}`);
-
 const dayOf = (appointment) => appointment.date.toISOString().slice(0, 10);
 
-// Logged-in user ka patient/doctor profile (admin ka koi nahi)
 const profileOf = (user) => {
   if (user.role === "patient") return Patient.findOne({ user: user._id });
   if (user.role === "doctor") return Doctor.findOne({ user: user._id });
   return null;
 };
 
-// Appointment (unpopulated) is user ki hai ya nahi
 const ownsAppointment = (appointment, user, profile) => {
   if (user.role === "admin") return true;
   if (!profile) return false;
@@ -29,7 +28,6 @@ const ownsAppointment = (appointment, user, profile) => {
   return field.toString() === profile._id.toString();
 };
 
-// Notification fail ho to main kaam (booking/cancel) nahi rukna chahiye
 const notifyParties = async (appointment, kind, skipUserId) => {
   try {
     const [patient, doctor] = await Promise.all([
@@ -54,7 +52,13 @@ const notifyParties = async (appointment, kind, skipUserId) => {
         patient: `Your appointment with ${withDr(doctor.name)} on ${when} was cancelled`,
         doctor: `Appointment with ${patient.name} on ${when} was cancelled`,
       },
+      completed: {
+        patient: `Your consultation with ${withDr(doctor.name)} on ${when} is completed.`,
+        doctor: `Appointment with ${patient.name} marked completed.`,
+      },
     }[kind];
+
+    if (!text) return;
 
     const targets = [
       { userId: patient.user, message: text.patient },
@@ -71,12 +75,38 @@ const notifyParties = async (appointment, kind, skipUserId) => {
         relatedId: appointment._id,
       });
     }
+
+    // Async background email & reminder via BullMQ (non-blocking)
+    if (patient.user && kind === "booked") {
+      const patientUser = await User.findById(patient.user).select("email").lean();
+      if (patientUser?.email) {
+        enqueueEmail({
+          to: patientUser.email,
+          subject: "Appointment Confirmed — Verma Hospital",
+          text: `${text.patient}\n\nThank you for choosing Verma Hospital.`,
+        }).catch(() => {});
+
+        // Schedule reminder 2 hours before appointment day morning if in future
+        const reminderAt = new Date(appointment.date.getTime() + 6 * 60 * 60 * 1000);
+        if (reminderAt.getTime() > Date.now() + 60 * 1000) {
+          enqueueAppointmentReminder({
+            appointmentId: appointment._id,
+            runAt: reminderAt,
+            payload: {
+              userId: String(patient.user),
+              email: patientUser.email,
+              message: `Reminder: You have an appointment with ${withDr(doctor.name)} on ${when}.`,
+            },
+          }).catch(() => {});
+        }
+      }
+    }
   } catch (err) {
     logger.error(`Appointment notification error: ${err.message}`);
   }
 };
 
-// GET /api/appointments?status=&page=&limit= - role ke hisaab se sirf apni
+// GET /api/appointments?status=&search=&page=&limit=
 exports.getAppointments = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
@@ -86,13 +116,12 @@ exports.getAppointments = async (req, res) => {
     if (req.user.role !== "admin") {
       const profile = await profileOf(req.user);
       if (!profile) return res.json({ appointments: [], total: 0, page: 1, pages: 1 });
-      filter[req.user.role] = profile._id; // role ka naam hi field ka naam hai: patient / doctor
+      filter[req.user.role] = profile._id;
     }
 
     const status = typeof req.query.status === "string" ? req.query.status : "";
     if (STATUSES.includes(status)) filter.status = status;
 
-    // Aane wali appointments me nearest pehle, baaki me latest pehle
     const sort = status === "scheduled" ? { date: 1, createdAt: 1 } : { date: -1, createdAt: -1 };
 
     const [appointments, total] = await Promise.all([
@@ -100,7 +129,7 @@ exports.getAppointments = async (req, res) => {
         .sort(sort)
         .skip((page - 1) * limit)
         .limit(limit)
-        .populate("patient", "name age gender")
+        .populate("patient", "name age gender phone")
         .populate("doctor", "name specialization"),
       Appointment.countDocuments(filter),
     ]);
@@ -124,7 +153,7 @@ exports.getAppointment = async (req, res) => {
     }
 
     await appointment.populate([
-      { path: "patient", select: "name age gender" },
+      { path: "patient", select: "name age gender phone" },
       { path: "doctor", select: "name specialization" },
     ]);
     res.json(appointment);
@@ -134,12 +163,11 @@ exports.getAppointment = async (req, res) => {
   }
 };
 
-// POST /api/appointments - admin (kisi bhi patient ke liye) ya patient (apne liye)
+// POST /api/appointments
 exports.createAppointment = async (req, res) => {
   try {
     const { doctor: doctorId, date, timeSlot, reason } = req.body;
 
-    // Patient ki pehchaan: patient role ke liye token se, admin ke liye body se
     let patient;
     if (req.user.role === "patient") {
       patient = await Patient.findOne({ user: req.user._id });
@@ -161,21 +189,13 @@ exports.createAppointment = async (req, res) => {
     if (!doctor) return res.status(404).json({ message: "Doctor not found" });
 
     const dateObj = parseDate(date);
-    if (!dateObj) {
-      return res.status(400).json({ message: "A valid date is required" });
-    }
+    if (!dateObj) return res.status(400).json({ message: "A valid date is required" });
     if (date < todayString()) {
       return res.status(400).json({ message: "You cannot book an appointment in the past" });
     }
-
-
-        if (date > lastBookableString()) {
-      return res
-        .status(400)
-        .json({ message: "Appointments can be booked up to 90 days in advance" });
+    if (date > lastBookableString()) {
+      return res.status(400).json({ message: "Appointments can be booked up to 90 days in advance" });
     }
-
-
     if (typeof timeSlot !== "string") {
       return res.status(400).json({ message: "A time slot is required" });
     }
@@ -183,7 +203,6 @@ exports.createAppointment = async (req, res) => {
       return res.status(400).json({ message: "Reason must be text up to 300 characters" });
     }
 
-    // Server khud check karta hai: din doctor ka working day ho, aur slot sach me free ho
     const { availableSlots, dayOff } = await getSlotsForDate(doctor, dateObj);
     if (dayOff) {
       return res.status(400).json({ message: "The doctor is not available on this day" });
@@ -202,6 +221,15 @@ exports.createAppointment = async (req, res) => {
       reason: typeof reason === "string" ? reason.trim() : undefined,
     });
 
+    await Promise.all([invalidateDashboard(), invalidateDoctorSlots(doctor._id)]);
+    await recordAudit({
+      req,
+      action: "APPOINTMENT_BOOKED",
+      entityType: "Appointment",
+      entityId: appointment._id,
+      metadata: { doctorId: String(doctor._id), date, timeSlot },
+    });
+
     logger.info(
       `Appointment created: ${appointment._id} (patient ${patient._id}, doctor ${doctor._id}) by ${req.user.email}`
     );
@@ -209,7 +237,6 @@ exports.createAppointment = async (req, res) => {
 
     res.status(201).json(appointment);
   } catch (err) {
-    // Do log ek hi second me same slot maangein to database ka unique index rokta hai
     if (err.code === 11000) {
       return res
         .status(409)
@@ -220,7 +247,7 @@ exports.createAppointment = async (req, res) => {
   }
 };
 
-// PUT /api/appointments/:id - sirf status aur notes badal sakte hain
+// PUT /api/appointments/:id
 exports.updateAppointment = async (req, res) => {
   try {
     const appointment = await Appointment.findById(req.params.id);
@@ -276,11 +303,17 @@ exports.updateAppointment = async (req, res) => {
     appointment.set(update);
     await appointment.save();
 
-    logger.info(
-      `Appointment ${appointment._id} updated (${Object.keys(update).join(", ")}) by ${req.user.email}`
-    );
-    if (update.status === "cancelled") {
-      await notifyParties(appointment, "cancelled", req.user._id);
+    await Promise.all([invalidateDashboard(), invalidateDoctorSlots(appointment.doctor)]);
+    await recordAudit({
+      req,
+      action: update.status ? `APPOINTMENT_${update.status.toUpperCase()}` : "APPOINTMENT_NOTES_UPDATED",
+      entityType: "Appointment",
+      entityId: appointment._id,
+      metadata: { fields: Object.keys(update) },
+    });
+
+    if (update.status === "cancelled" || update.status === "completed") {
+      await notifyParties(appointment, update.status, req.user._id);
     }
 
     res.json(appointment);
@@ -290,11 +323,19 @@ exports.updateAppointment = async (req, res) => {
   }
 };
 
-// DELETE /api/appointments/:id - sirf admin (history ke liye normally cancel karte hain, delete nahi)
+// DELETE /api/appointments/:id
 exports.deleteAppointment = async (req, res) => {
   try {
     const appointment = await Appointment.findByIdAndDelete(req.params.id);
     if (!appointment) return res.status(404).json({ message: "Appointment not found" });
+
+    await Promise.all([invalidateDashboard(), invalidateDoctorSlots(appointment.doctor)]);
+    await recordAudit({
+      req,
+      action: "APPOINTMENT_DELETED",
+      entityType: "Appointment",
+      entityId: appointment._id,
+    });
     logger.warn(`Appointment DELETED: ${appointment._id} by ${req.user.email}`);
     res.json({ message: "Appointment deleted" });
   } catch (err) {

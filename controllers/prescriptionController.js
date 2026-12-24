@@ -5,10 +5,13 @@ const Appointment = require("../models/Appointment");
 const Notification = require("../models/Notification");
 const logger = require("../config/logger");
 const { createNotification } = require("./notificationController");
+const { invalidateDashboard } = require("../services/cacheService");
+const { generatePrescriptionPdf } = require("../services/pdfService");
+const { recordAudit } = require("../services/auditService");
 
 const MAX_MEDICINES = 20;
 const CARE_STATUSES = ["scheduled", "completed"];
-const DOCTOR_DELETE_WINDOW_MS = 24 * 60 * 60 * 1000; // a doctor can fix a mistake for 24 hours
+const DOCTOR_DELETE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MEDICINE_LIMITS = { name: 100, dosage: 50, frequency: 50, duration: 50 };
 const EMPTY_LIST = { prescriptions: [], total: 0, page: 1, pages: 1 };
 
@@ -35,7 +38,7 @@ const cleanMedicines = (list) => {
   return { medicines };
 };
 
-// GET /api/prescriptions?page=&limit= - patient: own, doctor: the ones they wrote, admin: all
+// GET /api/prescriptions
 exports.getPrescriptions = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
@@ -69,7 +72,44 @@ exports.getPrescriptions = async (req, res) => {
   }
 };
 
-// POST /api/prescriptions - doctors only, and only for patients they have an appointment with
+// GET /api/prescriptions/:id/pdf - server-side PDF prescription download
+exports.downloadPrescriptionPdf = async (req, res) => {
+  try {
+    if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid prescription id" });
+
+    const prescription = await Prescription.findById(req.params.id)
+      .populate("patient", "name age gender")
+      .populate("doctor", "name specialization")
+      .lean();
+    if (!prescription) return res.status(404).json({ message: "Prescription not found" });
+
+    if (req.user.role === "patient") {
+      const patient = await Patient.findOne({ user: req.user._id }).select("_id");
+      if (!patient || String(prescription.patient?._id) !== patient._id.toString()) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+    } else if (req.user.role === "doctor") {
+      const doctor = await Doctor.findOne({ user: req.user._id }).select("_id");
+      if (!doctor || String(prescription.doctor?._id) !== doctor._id.toString()) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+    }
+
+    const pdf = await generatePrescriptionPdf(prescription);
+    const ref = `RX-${String(prescription._id).slice(-6).toUpperCase()}`;
+    res.set({
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `attachment; filename="${ref}.pdf"`,
+      "Cache-Control": "private, no-store",
+    });
+    res.send(pdf);
+  } catch (err) {
+    logger.error(`Prescription PDF error: ${err.message}`);
+    res.status(500).json({ message: "Failed to generate prescription PDF" });
+  }
+};
+
+// POST /api/prescriptions - doctors only
 exports.createPrescription = async (req, res) => {
   try {
     const doctor = await Doctor.findOne({ user: req.user._id });
@@ -119,7 +159,6 @@ exports.createPrescription = async (req, res) => {
     const cleaned = cleanMedicines(req.body.medicines);
     if (cleaned.error) return res.status(400).json({ message: cleaned.error });
 
-    // The doctor always comes from the login token, never from the request body
     const prescription = await Prescription.create({
       patient: patient._id,
       doctor: doctor._id,
@@ -127,6 +166,15 @@ exports.createPrescription = async (req, res) => {
       diagnosis: typeof diagnosis === "string" ? diagnosis.trim() : undefined,
       medicines: cleaned.medicines,
       notes: typeof notes === "string" ? notes.trim() : undefined,
+    });
+
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "PRESCRIPTION_CREATED",
+      entityType: "Prescription",
+      entityId: prescription._id,
+      metadata: { patientId: String(patient._id), medicineCount: cleaned.medicines.length },
     });
 
     logger.info(`Prescription created: ${prescription._id} (patient ${patient._id}) by ${req.user.email}`);
@@ -147,7 +195,7 @@ exports.createPrescription = async (req, res) => {
   }
 };
 
-// DELETE /api/prescriptions/:id - admin any, doctor only their own within 24 hours
+// DELETE /api/prescriptions/:id
 exports.deletePrescription = async (req, res) => {
   try {
     if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid prescription id" });
@@ -169,6 +217,13 @@ exports.deletePrescription = async (req, res) => {
     }
 
     await prescription.deleteOne();
+    await invalidateDashboard();
+    await recordAudit({
+      req,
+      action: "PRESCRIPTION_DELETED",
+      entityType: "Prescription",
+      entityId: prescription._id,
+    });
 
     try {
       await Notification.deleteMany({ type: "prescription", relatedId: prescription._id });

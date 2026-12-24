@@ -3,36 +3,47 @@ const Appointment = require("../models/Appointment");
 const User = require("../models/User");
 const logger = require("../config/logger");
 const { passwordProblem } = require("../utils/password");
-
 const { parseDate, getSlotsForDate } = require("../utils/schedule");
+const {
+  getOrSet,
+  invalidateDoctors,
+  invalidateDashboard,
+  invalidateDepartments,
+} = require("../services/cacheService");
+const { recordAudit } = require("../services/auditService");
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const SLOT_REGEX = /^(0[1-9]|1[0-2]):[0-5]\d (AM|PM)$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
 
-// Doctor khud sirf ye fields badal sakta hai. Name, specialization, fee sirf admin.
-const DOCTOR_SELF_EDITABLE = ["phone", "experienceYears", "availableDays", "timeSlots"];
+const DOCTOR_SELF_EDITABLE = [
+  "phone",
+  "experienceYears",
+  "availableDays",
+  "timeSlots",
+  "qualifications",
+  "bio",
+];
 
 const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const isText = (value, max) =>
   typeof value === "string" && value.trim().length > 0 && value.trim().length <= max;
 
-// "02:00 PM" ko minutes me badalta hai, taaki slots time ke hisaab se sort ho sakein
 const slotToMinutes = (slot) => {
   const [time, meridiem] = slot.split(" ");
   const [hours, minutes] = time.split(":").map(Number);
   return ((hours % 12) + (meridiem === "PM" ? 12 : 0)) * 60 + minutes;
 };
 
-// Role ke hisaab se doctor ka kitna data dikhana hai
 const shapeQuery = (query, role) => {
+  query.populate("department", "name code");
   if (role === "admin") return query.populate("user", "email");
-  if (role === "patient") return query.select("-user -phone"); // patient ko personal number nahi
+  if (role === "patient") return query.select("-user -phone");
   return query.select("-user");
 };
 
-// Body se sirf allowed fields lo aur validate karo
 const cleanDoctorInput = (body, { requireAll }) => {
   const data = {};
 
@@ -45,6 +56,27 @@ const cleanDoctorInput = (body, { requireAll }) => {
       return { error: "Specialization is required (max 100 characters)" };
     }
     data.specialization = body.specialization.trim();
+  }
+  if (body.department !== undefined) {
+    if (body.department === "" || body.department === null) {
+      data.department = null;
+    } else if (typeof body.department === "string" && OBJECT_ID_REGEX.test(body.department)) {
+      data.department = body.department;
+    } else {
+      return { error: "Invalid department id" };
+    }
+  }
+  if (body.qualifications !== undefined) {
+    if (typeof body.qualifications !== "string" || body.qualifications.length > 200) {
+      return { error: "Qualifications can be up to 200 characters" };
+    }
+    data.qualifications = body.qualifications.trim();
+  }
+  if (body.bio !== undefined) {
+    if (typeof body.bio !== "string" || body.bio.length > 600) {
+      return { error: "Bio can be up to 600 characters" };
+    }
+    data.bio = body.bio.trim();
   }
   if (body.phone !== undefined || requireAll) {
     if (!isText(body.phone, 20)) return { error: "Phone is required (max 20 characters)" };
@@ -69,7 +101,7 @@ const cleanDoctorInput = (body, { requireAll }) => {
     if (!Array.isArray(days) || !days.every((day) => DAYS.includes(day))) {
       return { error: "Invalid available days" };
     }
-    data.availableDays = DAYS.filter((day) => days.includes(day)); // duplicate hatao, week ke order me
+    data.availableDays = DAYS.filter((day) => days.includes(day));
   }
   if (body.timeSlots !== undefined) {
     const slots = body.timeSlots;
@@ -85,30 +117,54 @@ const cleanDoctorInput = (body, { requireAll }) => {
   return { data };
 };
 
-// GET /api/doctors?search=&page=&limit=
+// GET /api/doctors/me - doctor self profile
+exports.getMyDoctorProfile = async (req, res) => {
+  try {
+    const doctor = await Doctor.findOne({ user: req.user._id }).populate("department", "name code");
+    if (!doctor) return res.status(404).json({ message: "Doctor profile not found" });
+    res.json({ doctor });
+  } catch (err) {
+    logger.error(`Get own doctor profile error: ${err.message}`);
+    res.status(500).json({ message: "Failed to fetch doctor profile" });
+  }
+};
+
+// GET /api/doctors?search=&department=&page=&limit= - Redis cache-aside
 exports.getDoctors = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 9, 1), 50);
-
-    const filter = {};
     const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 50) : "";
-    if (search) {
-      const regex = new RegExp(escapeRegex(search), "i");
-      filter.$or = [{ name: regex }, { specialization: regex }];
-    }
+    const department =
+      typeof req.query.department === "string" && OBJECT_ID_REGEX.test(req.query.department)
+        ? req.query.department
+        : "";
 
-    const query = Doctor.find(filter)
-      .sort({ name: 1 })
-      .skip((page - 1) * limit)
-      .limit(limit);
+    const cacheKey = `vh:doctors:${req.user.role}:p${page}:l${limit}:d${department || "all"}:s${search.toLowerCase()}`;
 
-    const [doctors, total] = await Promise.all([
-      shapeQuery(query, req.user.role),
-      Doctor.countDocuments(filter),
-    ]);
+    const { data, cacheStatus } = await getOrSet(cacheKey, 120, async () => {
+      const filter = {};
+      if (department) filter.department = department;
+      if (search) {
+        const regex = new RegExp(escapeRegex(search), "i");
+        filter.$or = [{ name: regex }, { specialization: regex }];
+      }
 
-    res.json({ doctors, total, page, pages: Math.max(Math.ceil(total / limit), 1) });
+      const query = Doctor.find(filter)
+        .sort({ name: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit);
+
+      const [doctors, total] = await Promise.all([
+        shapeQuery(query, req.user.role).lean(),
+        Doctor.countDocuments(filter),
+      ]);
+
+      return { doctors, total, page, pages: Math.max(Math.ceil(total / limit), 1) };
+    });
+
+    res.set("X-Cache", cacheStatus);
+    res.json(data);
   } catch (err) {
     logger.error(`Get doctors error: ${err.message}`);
     res.status(500).json({ message: "Failed to fetch doctors" });
@@ -127,7 +183,7 @@ exports.getDoctor = async (req, res) => {
   }
 };
 
-// GET /api/doctors/:id/slots?date=YYYY-MM-DD
+// GET /api/doctors/:id/slots?date=YYYY-MM-DD - Redis cache-aside (short TTL 30s)
 exports.getAvailableSlots = async (req, res) => {
   try {
     const doctor = await Doctor.findById(req.params.id);
@@ -138,14 +194,17 @@ exports.getAvailableSlots = async (req, res) => {
       return res.status(400).json({ message: "date must be a valid date in YYYY-MM-DD format" });
     }
 
-    res.json(await getSlotsForDate(doctor, date));
+    const cacheKey = `vh:slots:${doctor._id}:${req.query.date}`;
+    const { data, cacheStatus } = await getOrSet(cacheKey, 30, () => getSlotsForDate(doctor, date));
+    res.set("X-Cache", cacheStatus);
+    res.json(data);
   } catch (err) {
     logger.error(`Get slots error: ${err.message}`);
     res.status(500).json({ message: "Failed to fetch available slots" });
   }
 };
 
-// POST /api/doctors - admin only. The doctor's profile and login account are created together.
+// POST /api/doctors - admin only
 exports.createDoctor = async (req, res) => {
   let user = null;
   let doctor = null;
@@ -167,7 +226,6 @@ exports.createDoctor = async (req, res) => {
       return res.status(400).json({ message: "Email already registered" });
     }
 
-    // The password is temporary: the doctor must replace it at the first login
     user = await User.create({
       name: data.name,
       email: cleanEmail,
@@ -179,10 +237,18 @@ exports.createDoctor = async (req, res) => {
     user.doctorProfile = doctor._id;
     await user.save();
 
+    await Promise.all([invalidateDoctors(), invalidateDepartments(), invalidateDashboard()]);
+    await recordAudit({
+      req,
+      action: "DOCTOR_CREATED",
+      entityType: "Doctor",
+      entityId: doctor._id,
+      metadata: { email: cleanEmail, specialization: doctor.specialization },
+    });
+
     logger.info(`Doctor created: ${doctor._id} (${cleanEmail}) by ${req.user.email}`);
-    res.status(201).json(doctor);
+    res.status(201).json(await doctor.populate("department", "name code"));
   } catch (err) {
-    // If anything fails half way, no half-made account is left behind
     if (doctor) await doctor.deleteOne().catch(() => {});
     if (user) await user.deleteOne().catch(() => {});
 
@@ -193,7 +259,8 @@ exports.createDoctor = async (req, res) => {
     res.status(400).json({ message: "Failed to create doctor" });
   }
 };
-// PUT /api/doctors/:id - admin sab kuch, doctor sirf apna limited profile
+
+// PUT /api/doctors/:id - admin all, doctor own availability/profile fields
 exports.updateDoctor = async (req, res) => {
   try {
     const doctor = await Doctor.findById(req.params.id);
@@ -208,7 +275,8 @@ exports.updateDoctor = async (req, res) => {
       const blocked = Object.keys(req.body).filter((key) => !DOCTOR_SELF_EDITABLE.includes(key));
       if (blocked.length > 0) {
         return res.status(403).json({
-          message: "Doctors can only update phone, experience, available days and time slots",
+          message:
+            "Doctors can only update phone, experience, bio, qualifications, available days and time slots",
         });
       }
     }
@@ -223,12 +291,20 @@ exports.updateDoctor = async (req, res) => {
       req.params.id,
       { $set: data },
       { new: true, runValidators: true }
-    );
+    ).populate("department", "name code");
 
-    // Naam login account me bhi hai, dono jagah same rehna chahiye
     if (data.name && updated.user) {
       await User.findByIdAndUpdate(updated.user, { name: data.name });
     }
+
+    await Promise.all([invalidateDoctors(), invalidateDepartments(), invalidateDashboard()]);
+    await recordAudit({
+      req,
+      action: "DOCTOR_UPDATED",
+      entityType: "Doctor",
+      entityId: updated._id,
+      metadata: { fields: Object.keys(data) },
+    });
 
     logger.info(`Doctor updated: ${updated._id} by ${req.user.email}`);
     res.json(updated);
@@ -238,7 +314,7 @@ exports.updateDoctor = async (req, res) => {
   }
 };
 
-// DELETE /api/doctors/:id - sirf admin
+// DELETE /api/doctors/:id - admin only
 exports.deleteDoctor = async (req, res) => {
   try {
     const doctor = await Doctor.findById(req.params.id);
@@ -251,9 +327,17 @@ exports.deleteDoctor = async (req, res) => {
       });
     }
 
-    // Pehle login account hatao (access band), phir profile
     if (doctor.user) await User.findByIdAndDelete(doctor.user);
     await doctor.deleteOne();
+
+    await Promise.all([invalidateDoctors(), invalidateDepartments(), invalidateDashboard()]);
+    await recordAudit({
+      req,
+      action: "DOCTOR_DELETED",
+      entityType: "Doctor",
+      entityId: doctor._id,
+      metadata: { name: doctor.name },
+    });
 
     logger.warn(`Doctor DELETED: ${doctor._id} (${doctor.name}) by ${req.user.email}`);
     res.json({ message: "Doctor deleted" });

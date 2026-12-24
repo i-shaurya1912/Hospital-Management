@@ -3,15 +3,16 @@ const router = express.Router();
 const upload = require("../middleware/upload");
 const {
   getRecords,
+  getSignedUrl,
   downloadRecord,
   uploadRecord,
   deleteRecord,
 } = require("../controllers/medicalRecordController");
 const { protect, authorize } = require("../middleware/auth");
+const { validateObjectId } = require("../middleware/validate");
 
 router.use(protect);
 
-// Turns multer's errors into clean JSON (no stack traces, no file paths)
 const handleUpload = (req, res, next) => {
   upload.single("file")(req, res, (err) => {
     if (!err) return next();
@@ -25,8 +26,9 @@ const handleUpload = (req, res, next) => {
 };
 
 router.get("/", getRecords);
-router.get("/:id/file", downloadRecord);
+router.get("/:id/signed-url", validateObjectId(), getSignedUrl);
+router.get("/:id/file", validateObjectId(), downloadRecord);
 router.post("/", authorize("admin", "doctor"), handleUpload, uploadRecord);
-router.delete("/:id", authorize("admin", "doctor"), deleteRecord);
+router.delete("/:id", authorize("admin", "doctor"), validateObjectId(), deleteRecord);
 
 module.exports = router;

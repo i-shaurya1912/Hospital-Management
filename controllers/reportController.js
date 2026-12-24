@@ -1,17 +1,24 @@
+const fs = require("fs");
 const Appointment = require("../models/Appointment");
 const Bill = require("../models/Bill");
+const Department = require("../models/Department");
 const Doctor = require("../models/Doctor");
 const Patient = require("../models/Patient");
 const Prescription = require("../models/Prescription");
+const ReportJob = require("../models/ReportJob");
+const Staff = require("../models/Staff");
 const logger = require("../config/logger");
 const { parseDate, todayString } = require("../utils/schedule");
+const { getOrSet } = require("../services/cacheService");
+const { enqueueReportJob } = require("../services/queueService");
+const { generateHospitalReportPdf } = require("../services/pdfService");
+const { storeBuffer, getLocalFilePath, getS3Stream, createPresignedDownloadUrl } = require("../services/storageService");
+const { recordAudit } = require("../services/auditService");
 
 const HOSPITAL_TZ = "Asia/Kolkata";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const round2 = (n) => Math.round(n * 100) / 100;
-
-// Today in hospital time, as the UTC-midnight Date that appointments are stored with
 const startOfToday = () => parseDate(todayString());
 
 const statusCounts = async (filter) => {
@@ -26,7 +33,6 @@ const statusCounts = async (filter) => {
   return result;
 };
 
-// Adds up an expression over all bills that match
 const sumBills = async (match, expression) => {
   const [row] = await Bill.aggregate([
     { $match: match },
@@ -35,17 +41,14 @@ const sumBills = async (match, expression) => {
   return row ? round2(row.total) : 0;
 };
 
-// Money actually received
 const collectedAmount = (match = {}) => sumBills(match, { $ifNull: ["$amountPaid", 0] });
 
-// Billed but not received yet
 const outstandingAmount = (match = {}) =>
   sumBills(
     { ...match, status: { $ne: "paid" } },
     { $subtract: ["$totalAmount", { $ifNull: ["$amountPaid", 0] }] }
   );
 
-// Money received per month for the last 6 months (hospital time). Months with no payments show 0.
 const monthlyRevenue = async () => {
   const [yearNow, monthNow] = todayString().split("-").map(Number);
 
@@ -59,7 +62,6 @@ const monthlyRevenue = async () => {
     });
   }
 
-  // One extra day of margin at the start; rows outside the 6 months are ignored below
   const start = new Date(Date.UTC(months[0].y, months[0].m - 1, 1) - DAY_MS);
 
   const rows = await Bill.aggregate([
@@ -94,13 +96,13 @@ const countToday = (filter) => {
 const countUpcoming = (filter) =>
   Appointment.countDocuments({ ...filter, status: "scheduled", date: { $gte: startOfToday() } });
 
-// The dashboard only needs names, so we do not populate phone, address and so on
 const upcomingAppointments = (filter) =>
   Appointment.find({ ...filter, status: "scheduled", date: { $gte: startOfToday() } })
     .sort({ date: 1 })
     .limit(5)
     .populate("patient", "name")
-    .populate("doctor", "name specialization");
+    .populate("doctor", "name specialization")
+    .lean();
 
 const emptySummary = (stats) => ({
   stats,
@@ -109,20 +111,43 @@ const emptySummary = (stats) => ({
 });
 
 const adminSummary = async () => {
-  const [patients, doctors, appointmentsToday, byStatus, revenue, pending, revenueByMonth, upcoming] =
-    await Promise.all([
-      Patient.countDocuments(),
-      Doctor.countDocuments(),
-      countToday({}),
-      statusCounts({}),
-      collectedAmount(),
-      outstandingAmount(),
-      monthlyRevenue(),
-      upcomingAppointments({}),
-    ]);
+  const [
+    patients,
+    doctors,
+    departments,
+    staffCount,
+    totalAppointments,
+    appointmentsToday,
+    byStatus,
+    revenue,
+    pending,
+    revenueByMonth,
+    upcoming,
+  ] = await Promise.all([
+    Patient.countDocuments(),
+    Doctor.countDocuments(),
+    Department.countDocuments({ status: "active" }),
+    Staff.countDocuments({ status: "active" }),
+    Appointment.countDocuments(),
+    countToday({}),
+    statusCounts({}),
+    collectedAmount(),
+    outstandingAmount(),
+    monthlyRevenue(),
+    upcomingAppointments({}),
+  ]);
 
   return {
-    stats: { patients, doctors, appointmentsToday, revenue, pending },
+    stats: {
+      patients,
+      doctors,
+      departments,
+      staff: staffCount,
+      totalAppointments,
+      appointmentsToday,
+      revenue,
+      pending,
+    },
     appointmentsByStatus: byStatus,
     revenueByMonth,
     upcoming,
@@ -174,17 +199,169 @@ const patientSummary = async (user) => {
   };
 };
 
-// GET /api/reports/summary - different data for each role
+// GET /api/reports/summary - Redis cache-aside (TTL 60s), invalidated on relevant writes
 exports.getSummary = async (req, res) => {
   try {
-    const { role } = req.user;
-    let summary;
-    if (role === "admin") summary = await adminSummary();
-    else if (role === "doctor") summary = await doctorSummary(req.user);
-    else summary = await patientSummary(req.user);
-    res.json(summary);
+    const { role, _id } = req.user;
+    const cacheKey = role === "admin" ? "vh:summary:admin" : `vh:summary:${role}:${_id}`;
+
+    const { data, cacheStatus } = await getOrSet(cacheKey, 60, async () => {
+      if (role === "admin") return adminSummary();
+      if (role === "doctor") return doctorSummary(req.user);
+      return patientSummary(req.user);
+    });
+
+    res.set("X-Cache", cacheStatus);
+    res.json(data);
   } catch (err) {
     logger.error(`Get summary error: ${err.message}`);
     res.status(500).json({ message: "Failed to load dashboard" });
+  }
+};
+
+// GET /api/reports/jobs - admin only
+exports.listReportJobs = async (req, res) => {
+  try {
+    const jobs = await ReportJob.find()
+      .sort({ createdAt: -1 })
+      .limit(25)
+      .populate("requestedBy", "name email");
+    res.json({ jobs });
+  } catch (err) {
+    logger.error(`List report jobs error: ${err.message}`);
+    res.status(500).json({ message: "Failed to load report jobs" });
+  }
+};
+
+// POST /api/reports/jobs - admin only. Uses BullMQ worker when Redis is ready; otherwise runs safely inline.
+exports.createReportJob = async (req, res) => {
+  try {
+    const { type } = req.body;
+    const reportJob = await ReportJob.create({
+      requestedBy: req.user._id,
+      type,
+      status: "queued",
+    });
+
+    const queued = await enqueueReportJob({
+      reportJobId: reportJob._id,
+      type,
+      requestedBy: req.user._id,
+    });
+
+    if (queued.queued) {
+      reportJob.jobId = queued.jobId;
+      await reportJob.save();
+      await recordAudit({
+        req,
+        action: "REPORT_JOB_QUEUED",
+        entityType: "ReportJob",
+        entityId: reportJob._id,
+        metadata: { type, mode: "bullmq" },
+      });
+      return res.status(202).json({ job: reportJob, mode: "async_queue" });
+    }
+
+    // Inline fallback when Redis worker isn't active in local dev
+    const summaryData = await adminSummary();
+    const appointments = await Appointment.find()
+      .sort({ date: -1 })
+      .limit(20)
+      .populate("patient", "name")
+      .populate("doctor", "name")
+      .lean();
+
+    const pdfBuffer = await generateHospitalReportPdf({
+      type,
+      summary: {
+        "Total Patients": summaryData.stats.patients,
+        "Total Doctors": summaryData.stats.doctors,
+        "Active Departments": summaryData.stats.departments,
+        "Revenue Collected": `INR ${summaryData.stats.revenue.toLocaleString("en-IN")}`,
+        "Outstanding Dues": `INR ${summaryData.stats.pending.toLocaleString("en-IN")}`,
+        "Appointments Today": summaryData.stats.appointmentsToday,
+      },
+      revenueByMonth: type === "appointments" ? [] : summaryData.revenueByMonth,
+      rows:
+        type === "revenue"
+          ? []
+          : appointments.map(
+              (a) =>
+                `${new Date(a.date).toISOString().slice(0, 10)} | ${a.timeSlot} | ${a.patient?.name || "-"} with ${a.doctor?.name || "-"} [${a.status}]`
+            ),
+    });
+
+    const fileName = `verma-hospital-${type}-${new Date().toISOString().slice(0, 10)}.pdf`;
+    const stored = await storeBuffer({
+      buffer: pdfBuffer,
+      contentType: "application/pdf",
+      extension: "pdf",
+      folder: "reports",
+    });
+
+    reportJob.status = "completed";
+    reportJob.fileKey = stored.key;
+    reportJob.storage = stored.storage;
+    reportJob.fileName = fileName;
+    reportJob.completedAt = new Date();
+    await reportJob.save();
+
+    await recordAudit({
+      req,
+      action: "REPORT_GENERATED",
+      entityType: "ReportJob",
+      entityId: reportJob._id,
+      metadata: { type, mode: "inline_fallback" },
+    });
+
+    return res.status(201).json({ job: reportJob, mode: "inline_fallback" });
+  } catch (err) {
+    logger.error(`Create report job error: ${err.message}`);
+    res.status(500).json({ message: "Failed to generate report" });
+  }
+};
+
+// GET /api/reports/jobs/:id/download - admin only
+exports.downloadReportJob = async (req, res) => {
+  try {
+    const job = await ReportJob.findById(req.params.id);
+    if (!job) return res.status(404).json({ message: "Report job not found" });
+    if (job.status !== "completed" || !job.fileKey) {
+      return res.status(409).json({ message: "Report is not ready for download yet" });
+    }
+
+    if (job.storage === "s3") {
+      const signed = await createPresignedDownloadUrl({
+        storage: "s3",
+        key: job.fileKey,
+        fileName: job.fileName || "report.pdf",
+        contentType: "application/pdf",
+      });
+      if (signed) return res.redirect(signed);
+      const stream = await getS3Stream(job.fileKey);
+      res.set({
+        "Content-Type": "application/pdf",
+        "Content-Disposition": `attachment; filename="${job.fileName || "report.pdf"}"`,
+      });
+      return stream.pipe(res);
+    }
+
+    const file = getLocalFilePath(job.fileKey);
+    if (!file) return res.status(404).json({ message: "Report file unavailable" });
+    try {
+      await fs.promises.access(file);
+    } catch {
+      return res.status(404).json({ message: "Report file missing on disk" });
+    }
+
+    res.set({
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `attachment; filename="${job.fileName || "report.pdf"}"`,
+      "Cache-Control": "private, no-store",
+    });
+    return res.sendFile(file);
+  } catch (err) {
+    logger.error(`Download report error: ${err.message}`);
+    res.status(500).json({ message: "Failed to download report" });
   }
 };
